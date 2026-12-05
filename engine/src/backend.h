@@ -146,6 +146,16 @@ backend *cpu_open(const model *m, const graph *g);
  * if libamdhip64.so or a device is missing. */
 backend *gpu_open(const model *m, const graph *g, const char *hsaco);
 void gpu_trace_flush(void);
+/* What ie-serve shows as its H38 expert cache: the live shape (cached outer
+ * layers, slots per layer, the VRAM the expert slabs hold) and the cache's own
+ * lifetime counters. Host-side state only - no HIP call, so the reader neither
+ * syncs the GPU nor queues work. 0 (out untouched) when there is no H38: a CPU
+ * backend, or the cache disabled. Call only on a backend from gpu_open. */
+typedef struct {
+  uint32_t layers, slots_per_layer;
+  uint64_t allocated_bytes, hits, misses, dma_bytes, waves, subbatches;
+} gpu_moe_stats;
+int gpu_moe_cache_stats(backend *b, gpu_moe_stats *out);
 /* Before model_load: start HIP and set ie_mat_sink, so that each matrix
  * goes to the GPU as soon as it is repacked (host memory: one layer). */
 void gpu_stream_init(void);

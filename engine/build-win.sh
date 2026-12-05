@@ -152,7 +152,7 @@ done
 
 # ie-serve: the OpenAI-compatible server (SERVE.md); Winsock via src/win_net.h
 echo "== $B/ie-serve.exe"
-SERVE_SRC="src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c src/tok.c src/json.c src/chat.c src/vision.c src/serve.c"
+SERVE_SRC="src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c src/tok.c src/json.c src/chat.c src/vision.c src/telemetry.c src/serve.c"
 n=0
 # -static: -lpthread would otherwise import libwinpthread-1.dll from the
 # MinGW bin directory, which is on PATH for this script but not in the shell
@@ -209,6 +209,10 @@ echo "== vocab_shortlist_test (IE_DRAFT_VOCAB=64k loader: SHA-256, the manifest 
 echo "== dry_test (the loop penalty: --dry-multiplier, made-up histories)"
 "$GCC" $HOST_CFLAGS -o "$B/dry_test.exe" tests/dry_test.c src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c -lm
 "$(w "$ROOT/$B/dry_test.exe")"
+
+echo "== telemetry_test (the /metrics contract: pinned fields, nulls, rates)"
+"$GCC" $HOST_CFLAGS -o "$B/telemetry_test.exe" tests/telemetry_test.c src/telemetry.c src/json.c -lm -lpthread
+"$(w "$ROOT/$B/telemetry_test.exe")"
 
 for m in qwen2 llama llama-k flint; do
   case $m in

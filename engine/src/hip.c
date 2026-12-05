@@ -898,6 +898,7 @@ typedef struct {
   int moe_c_on;             /* H38: 1 when outer-layer host-backed VRAM SLRU cache is active */
   u32 moe_c_slots;          /* VRAM slots per cached outer layer */
   u32 moe_c_nlayers;        /* number of cached outer layers */
+  size_t moe_c_alloc;       /* H38 telemetry: VRAM bytes actually allocated for the expert slabs (the per-layer slab sum) */
   ink_moe_cache_layer *moe_c;
   u32 *moe_rt_pin;          /* 2 KiB pinned host buffer for rt D2H/remap/H2D */
   void *moe_rt_dev;         /* 2 KiB device buffer for remapped rt */
@@ -2641,6 +2642,7 @@ static void ink_moe_cache_setup(gpu_backend *b) {
   b->moe_c_on = 1;
   b->moe_c_slots = n_slots;
   b->moe_c_nlayers = n_outer;
+  b->moe_c_alloc = total_vram; /* the bytes the slabs below actually hold */
   fprintf(stderr, "gpu: H38 outer-expert VRAM SLRU cache enabled (%u layers, %u/%u slots = %.1f MiB VRAM, %.1f MiB freed, mode=%s)\n",
           n_outer, n_slots, m->n_exp, total_vram / 1048576.0,
           (total_full > total_vram ? (double)(total_full - total_vram) : 0.0) / 1048576.0,
@@ -2664,6 +2666,25 @@ static void ink_moe_cache_prepop(gpu_backend *b) {
     }
   }
   HIP(H.DeviceSynchronize());
+}
+
+/* What ie-serve shows as the H38 expert cache: the live shape (cached outer
+ * layers, slots per layer, the VRAM the expert slabs hold) and the cache's own
+ * lifetime counters, all host-side state - no HIP() call, so the engine thread's
+ * snapshot neither syncs the GPU nor queues work. 0 when there is no H38. */
+int gpu_moe_cache_stats(backend *bk, gpu_moe_stats *out) {
+  gpu_backend *b = (gpu_backend *)bk;
+  if (!b->moe_c_on) return 0;
+  memset(out, 0, sizeof *out);
+  out->layers = b->moe_c_nlayers;
+  out->slots_per_layer = b->moe_c_slots;
+  out->allocated_bytes = b->moe_c_alloc;
+  out->hits = b->moe_c_hits;
+  out->misses = b->moe_c_misses;
+  out->dma_bytes = b->moe_c_dma_bytes;
+  out->waves = b->moe_c_waves;
+  out->subbatches = b->moe_c_subbatches;
+  return 1;
 }
 
 static void gpu_set_rope(backend *bk, uint32_t pos0, uint32_t n, const float *cos_tab, const float *sin_tab);
