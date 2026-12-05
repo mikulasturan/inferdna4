@@ -167,6 +167,7 @@ typedef struct job {
   int content_started; /* split reasoning: a content character after </think> was sent */
   volatile int dead;   /* a write failed (the engine thread's or, paced, the sender thread's) */
   int tel_gen;         /* telemetry: the decode boundary passed, the answer is generating */
+  uint32_t tel_pub;    /* telemetry: output tokens at the last published decode boundary (CPU batches them) */
   double pace_last;    /* paced streaming: when the last step's tokens came (0: none yet) */
   /* Inkling-2 response block extraction (shared by streaming and non-streaming) */
   int ink_st;          /* 0: header/between blocks, 1: thinking, 2: text, 3: tool_json, 4: plain fallback */
@@ -232,8 +233,9 @@ static const char *status_text(int code) {
 }
 static void http_reply_cc(int fd, int code, const char *ctype, const char *cache, const char *body, size_t n) {
   sbuf h = {0};
-  sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n%s%s%sConnection: close\r\n\r\n", code, status_text(code), ctype, cache ? "Cache-Control: " : "",
-            cache ? cache : "", cache ? "\r\n" : "");
+  sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n", code, status_text(code), ctype);
+  if (cache) sb_printf(&h, "Cache-Control: %s\r\n", cache);
+  sb_puts(&h, "Connection: close\r\n\r\n");
   send_all(fd, h.p, h.n);
   if (n) send_all(fd, body, n);
   sb_free(&h);
@@ -911,7 +913,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     if (pace) PACE_DUE = (pace_first_fast() && j->n_tok == 1u) ? 0.0 : (t0 + gap * i), flush_text(j, 0); /* one chunk per token */
   }
   PACE_DUE = 0;
-  tel_decode(j->n_tok); /* the decode-batch boundary: live speed from the output tokens made so far */
+  if (TEL_GPU || j->n_tok - j->tel_pub >= 32u) j->tel_pub = j->n_tok, tel_decode(j->n_tok); /* the decode-batch boundary: live speed from the output tokens made so far; CPU: periodic batches, not a telemetry lock per token */
   if (!pace) flush_text(j, 0);
   if (j->stream && j->tools && !FLINT && !INKLING2 && j->tc_at >= 0 && !j->dead) { /* the tool calls as they are written */
     if (j->tcs_pos == (size_t)-1) j->tcs_pos = (size_t)j->tc_at;
