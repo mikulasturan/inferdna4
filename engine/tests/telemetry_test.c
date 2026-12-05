@@ -380,8 +380,7 @@ static void test_prompt_progress(void) {
   sb_free(&raw);
 }
 
-/* Decoding an answer whose first token came at 301.0: live speed appears with
- * the first usable timed sample and averages since decode began. */
+/* Live speed averages over cumulative engine work, not elapsed wall time. */
 static void test_live_speed(void) {
   restart(4096, 300.0, 1700000500L);
   tel_admit();
@@ -390,19 +389,18 @@ static void test_live_speed(void) {
   check_null("live", "tok_s", "live speed: null while reading (no decode running)");
   clk(301.0, 1700000501L);
   tel_generating(); /* the decode boundary: the first token came out */
-  tel_decode(0);    /* no output token published yet */
+  tel_decode(0, 0.0); /* no output token published yet */
   check_null("live", "tok_s", "live speed: null just after entering generating, with no output token yet");
-  tel_decode(1); /* the same clock instant: zero measured decode time */
+  tel_decode(1, 0.0);
   check_null("live", "tok_s", "live speed: null with zero decode time");
-  clk(301.0005, 1700000501L);
-  tel_decode(1);
+  tel_decode(1, 0.0005);
   check_null("live", "tok_s", "live speed: null for a decode time too small to measure speed by");
-  clk(306.0, 1700000506L);
-  tel_decode(25);
-  check_num("live", "tok_s", 5.0, "live speed: 25 tokens 5 s after decode began is 5 tok/s");
+  clk(316.0, 1700000516L); /* 15 s elapsed, but only 5 s were decode work */
+  tel_decode(25, 5.0);
+  check_num("live", "tok_s", 5.0, "live speed: 25 tokens in 5 s of decode excludes time spent on delivery");
   check_num("live", "tok_s", -1.0, "live speed: live.tok_s is a number once the decode has a timed sample");
-  clk(307.0, 1700000507L);
-  tel_decode(45);
+  clk(317.0, 1700000517L);
+  tel_decode(45, 6.0);
   check_num("live", "tok_s", 7.5, "live speed: averaged since decode began, not the last batch alone");
   clk(320.0, 1700000520L); /* time passes with no new boundary: a poll reports the last published one */
   check_num("live", "tok_s", 7.5, "live speed: a poll derives nothing, it repeats the last published boundary");
@@ -430,10 +428,10 @@ static void test_context_fill(void) {
   check_num("ie_serve", "context_fill", 0.5, "context fill: the whole prompt after prefill, not only the new work");
   clk(501.0, 1700000701L);
   tel_generating();
-  tel_decode(0);
+  tel_decode(0, 0.0);
   check_num("ie_serve", "context_fill", 0.5, "context fill: prompt only at the decode boundary");
   clk(502.0, 1700000702L);
-  tel_decode(128);
+  tel_decode(128, 1.0);
   check_num("ie_serve", "context_fill", 0.5625, "context fill: prompt tokens plus the output tokens so far");
   { /* one poll: the denominator is ie_serve.context_tokens itself, verify room excluded (a room of 8 would move it) */
     char err[128] = "";
@@ -445,7 +443,7 @@ static void test_context_fill(void) {
     json_free(m);
   }
   clk(503.0, 1700000703L);
-  tel_decode(1600); /* the context holds no more than this: fill would be 1.28 */
+  tel_decode(1600, 2.0); /* the context holds no more than this: fill would be 1.28 */
   check_num("ie_serve", "context_fill", 1.0, "context fill: clamped to 1");
   terminal(TEL_DONE, 1, 1024, 0, 1600, 1600, 0, 2000.0);
   check_null("ie_serve", "context_fill", "context fill: null after the request, never the retained cache");
@@ -473,7 +471,7 @@ static void test_live_field_types(void) {
   clk(701.0, 1700000901L);
   tel_generating();
   clk(702.0, 1700000902L);
-  tel_decode(10);
+  tel_decode(10, 1.0);
   check_state("generating", "field types: live.state is generating while the model decodes");
   check_num("live", "tok_s", -1.0, "field types: live.tok_s is a nonnegative number while decoding");
   terminal(TEL_DONE, 1, 200, 0, 10, 10, 0, 1000.0);

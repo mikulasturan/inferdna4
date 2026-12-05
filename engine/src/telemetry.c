@@ -44,7 +44,7 @@ static int T_STARTED, T_PHASE, T_DEPTH, T_N, T_HEAD; /* T_HEAD: the newest row *
 static uint32_t T_CTX;
 static uint32_t T_PF_DONE, T_PF_TOTAL; /* the active request's prefill work boundary (total 0: the final prompt length is unknown) */
 static uint32_t T_OUT;                /* output tokens published at the last decode-batch boundary */
-static double T_DEC_MONO, T_LIVE_TOKS; /* when decode began (0: not yet); the live decode speed (NAN: no usable sample) */
+static double T_LIVE_TOKS; /* NAN: no usable live decode sample */
 static double T_START_MONO, T_DEQ_MONO;
 static uint64_t T_REQUESTS, T_PROMPT, T_CACHED, T_OUTPUT;
 static double T_DECODE_MS;
@@ -76,7 +76,7 @@ void tel_set_clock(tel_clock fn, void *ctx) {
  * reports no retained cache occupancy and no speed. */
 static void tel_clear_live(void) {
   T_PF_DONE = T_PF_TOTAL = 0;
-  T_OUT = 0, T_DEC_MONO = 0.0, T_LIVE_TOKS = NAN;
+  T_OUT = 0, T_LIVE_TOKS = NAN;
 }
 
 void tel_start(uint32_t context_tokens) {
@@ -110,10 +110,9 @@ void tel_dequeue(void) {
 }
 
 void tel_generating(void) {
-  double mono;
-  tel_now(&mono, NULL);
+  /* The first output batch marks the decode boundary, before reply delivery. */
   pthread_mutex_lock(&TM);
-  if (T_PHASE == PH_READ) T_PHASE = PH_GEN, T_DEC_MONO = mono; /* the decode boundary, and the instant the live speed averages from; idle cache work never comes here */
+  if (T_PHASE == PH_READ) T_PHASE = PH_GEN;
   pthread_mutex_unlock(&TM);
 }
 
@@ -127,19 +126,13 @@ void tel_prefill(uint32_t done, uint32_t total) {
 }
 
 #define TEL_SAMPLE_S 1e-3 /* the shortest decode time a live speed may average over */
-/* A decode-batch boundary: out_tokens output tokens made so far, and the live
- * decode speed averaged since decode began. It is published here and never
- * re-derived by a poll, and stays null until the sample is usable: output tokens
- * plus at least TEL_SAMPLE_S of measured decode time, so a request that just
- * entered generating has no measurable speed and a poll of it shows a dash. */
-void tel_decode(uint32_t out_tokens) {
-  double mono;
-  tel_now(&mono, NULL);
+/* Publish the engine-side duration, never time spent delivering the reply or
+ * waiting for a poll. A short or untimed sample has no usable rate. */
+void tel_decode(uint32_t out_tokens, double decode_s) {
   pthread_mutex_lock(&TM);
-  if (T_PHASE == PH_READ) T_PHASE = PH_GEN, T_DEC_MONO = mono; /* the decode boundary, if tel_generating did not see it */
+  if (T_PHASE == PH_READ) T_PHASE = PH_GEN;
   T_OUT = out_tokens;
-  const double dec_s = T_DEC_MONO > 0.0 && mono > T_DEC_MONO ? mono - T_DEC_MONO : 0.0;
-  T_LIVE_TOKS = out_tokens && dec_s >= TEL_SAMPLE_S ? (double)out_tokens / dec_s : NAN;
+  T_LIVE_TOKS = out_tokens && isfinite(decode_s) && decode_s >= TEL_SAMPLE_S ? (double)out_tokens / decode_s : NAN;
   pthread_mutex_unlock(&TM);
 }
 

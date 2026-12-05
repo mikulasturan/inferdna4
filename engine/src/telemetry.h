@@ -54,7 +54,7 @@ void tel_admit(void); /* a request joined the inference queue: the one lifetime 
 void tel_dequeue(void); /* the engine took it: it is the active request, reading */
 void tel_generating(void); /* the decode boundary: the active request generates (a no-op otherwise) */
 void tel_prefill(uint32_t done, uint32_t total); /* a prefill work boundary: done of total prompt tokens are ready for generation (total 0: the final prompt length is unknown) */
-void tel_decode(uint32_t out_tokens);            /* a decode-batch boundary: out_tokens output tokens so far, and the live decode speed since decode began */
+void tel_decode(uint32_t out_tokens, double decode_s); /* output tokens and cumulative decode seconds at an engine work boundary, excluding delivery */
 void tel_terminal(const tel_term *t); /* the active request ended: one row, the counters and the clearing, published together */
 void tel_h38_publish(const tel_h38 *h); /* the engine thread at model readiness and at request termination: what the backend's H38 cache holds now */
 

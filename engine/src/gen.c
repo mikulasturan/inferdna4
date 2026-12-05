@@ -5880,13 +5880,13 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
       }
       if (pg.fn && ((pos - S) & 31u) == 31u) pg.fn(pg.ctx, pos + 1, pg.total); /* CPU: a prefill work boundary every 32 tokens, not a progress lock per token */
     }
-    if (pg.fn && n_prompt > S) pg.fn(pg.ctx, n_prompt - 1, pg.total);
     if (cache && ck_at(c, n_prompt - 1) < 0) ck_save(c, n_prompt - 1, GEN_CK_PROMPT, -1);
     const float *er_last = p->n_imgs ? img_row_at(p->imgs, p->n_imgs, c->m->dim, n_prompt - 1) : NULL;
     b->ext_rows = er_last ? &er_last : NULL;
     first = b->step(b, prompt[n_prompt - 1], n_prompt - 1, sp->temp > 0.0f ? c->logits : NULL, &ms);
     b->ext_rows = NULL;
     if (sp->temp > 0.0f) first = sample(sp, c->logits, V);
+    if (pg.fn) pg.fn(pg.ctx, n_prompt, pg.total);
   }
   st->prefill_ms = now_ms() - t0;
 

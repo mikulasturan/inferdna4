@@ -168,6 +168,7 @@ typedef struct job {
   volatile int dead;   /* a write failed (the engine thread's or, paced, the sender thread's) */
   int tel_gen;         /* telemetry: the decode boundary passed, the answer is generating */
   uint32_t tel_pub;    /* telemetry: output tokens at the last published decode boundary (CPU batches them) */
+  double tel_decode_s, tel_emit_end; /* cumulative time between output batches, excluding delivery */
   double pace_last;    /* paced streaming: when the last step's tokens came (0: none yet) */
   /* Inkling-2 response block extraction (shared by streaming and non-streaming) */
   int ink_st;          /* 0: header/between blocks, 1: thinking, 2: text, 3: tool_json, 4: plain fallback */
@@ -231,18 +232,18 @@ static const char *status_text(int code) {
   default: return "Error";
   }
 }
-static void http_reply_cc(int fd, int code, const char *ctype, const char *cache, const char *body, size_t n) {
+static int http_reply_cc(int fd, int code, const char *ctype, const char *cache, const char *body, size_t n) {
   sbuf h = {0};
   sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n", code, status_text(code), ctype);
   if (cache) sb_printf(&h, "Cache-Control: %s\r\n", cache);
   sb_puts(&h, "Connection: close\r\n\r\n");
-  send_all(fd, h.p, h.n);
-  if (n) send_all(fd, body, n);
+  const int failed = send_all(fd, h.p, h.n) || (n && send_all(fd, body, n));
   sb_free(&h);
+  return failed;
 }
-static void http_reply(int fd, int code, const char *ctype, const char *body, size_t n) { http_reply_cc(fd, code, ctype, NULL, body, n); }
-static void http_error(int fd, int code, const char *type, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
-static void http_error(int fd, int code, const char *type, const char *fmt, ...) {
+static int http_reply(int fd, int code, const char *ctype, const char *body, size_t n) { return http_reply_cc(fd, code, ctype, NULL, body, n); }
+static int http_error(int fd, int code, const char *type, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static int http_error(int fd, int code, const char *type, const char *fmt, ...) {
   char msg[512];
   va_list ap;
   va_start(ap, fmt);
@@ -252,8 +253,9 @@ static void http_error(int fd, int code, const char *type, const char *fmt, ...)
   sb_puts(&b, "{\"error\":{\"message\":");
   sb_json_str(&b, msg, strlen(msg));
   sb_printf(&b, ",\"type\":\"%s\",\"code\":%d}}", type, code);
-  http_reply(fd, code, "application/json", b.p, b.n);
+  const int failed = http_reply(fd, code, "application/json", b.p, b.n);
   sb_free(&b);
+  return failed;
 }
 /* 1 if the client closed its side (a check that does not wait) */
 static int peer_gone(int fd) {
@@ -882,9 +884,7 @@ static void on_prefill(void *ctx, uint32_t done, uint32_t total) {
   (void)ctx;
   tel_prefill(done, total);
 }
-static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
-  job *j = ctx;
-  if (n && !j->tel_gen) j->tel_gen = 1, tel_generating(); /* the decode boundary: telemetry sees the answer generating */
+static int deliver_tokens(job *j, const uint32_t *t, uint32_t n, uint32_t count) {
   const int pace = PACE && j->stream;
   double t0 = 0, gap = 0;
   if (pace) { /* this step's tokens go out evenly over about the time a step takes */
@@ -897,12 +897,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     gap = n ? PACE_STEP / n : 0;
     pace_step();
   }
-  for (uint32_t i = 0; i < n; i++) {
-    if (is_stop(t[i])) {
-      j->finish = 1;
-      PACE_DUE = 0;
-      return 1;
-    }
+  for (uint32_t i = 0; i < count; i++) {
     if (j->auto_think && j->n_tok == 0 && THINK_ID >= 0 && t[i] == (uint32_t)THINK_ID) /* flint: a reasoning block */
       j->think = 1, j->think_end = -1, j->rp = 7;
     uint32_t len;
@@ -913,7 +908,10 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     if (pace) PACE_DUE = (pace_first_fast() && j->n_tok == 1u) ? 0.0 : (t0 + gap * i), flush_text(j, 0); /* one chunk per token */
   }
   PACE_DUE = 0;
-  if (TEL_GPU || j->n_tok - j->tel_pub >= 32u) j->tel_pub = j->n_tok, tel_decode(j->n_tok); /* the decode-batch boundary: live speed from the output tokens made so far; CPU: periodic batches, not a telemetry lock per token */
+  if (count < n) { /* the batch ended at a stop token */
+    j->finish = 1;
+    return 1;
+  }
   if (!pace) flush_text(j, 0);
   if (j->stream && j->tools && !FLINT && !INKLING2 && j->tc_at >= 0 && !j->dead) { /* the tool calls as they are written */
     if (j->tcs_pos == (size_t)-1) j->tcs_pos = (size_t)j->tc_at;
@@ -924,6 +922,23 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     return 1;
   }
   return 0;
+}
+
+static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
+  job *j = ctx;
+  const double boundary = mono_s();
+  if (j->tel_gen) j->tel_decode_s += boundary - j->tel_emit_end;
+  else j->tel_gen = 1, tel_generating();
+  uint32_t count = 0;
+  while (count < n && !is_stop(t[count])) count++;
+  const uint32_t output = j->n_tok + count;
+  if (TEL_GPU || output - j->tel_pub >= 32u) {
+    j->tel_pub = output;
+    tel_decode(output, j->tel_decode_s);
+  }
+  const int stop = deliver_tokens(j, t, n, count);
+  j->tel_emit_end = mono_s();
+  return stop;
 }
 
 /* ---- the hit rate: how many prompt tokens the cache supplied (a log line every IE_HIT_LOG_N requests, default 10, and
@@ -1003,8 +1018,8 @@ static void run_job(job *j) {
       if (!ok) {
         for (size_t z = 0; z < k; z++) vision_emb_free(&vembs[z]);
         free(vembs), free(gimgs);
-        http_error(j->fd, 400, "invalid_request_error", "image %zu: %s", k + 1, verr);
-        tel_finish(j, TEL_ERROR, NULL); /* vision preparation failed: an error row, nothing measured */
+        const int failed = http_error(j->fd, 400, "invalid_request_error", "image %zu: %s", k + 1, verr);
+        tel_finish(j, failed ? TEL_CANCELLED : TEL_ERROR, NULL);
         return;
       }
     }
@@ -1031,9 +1046,9 @@ static void run_job(job *j) {
     if (used >= O.ctx) {
       for (size_t z = 0; z < j->n_img_urls; z++) vision_emb_free(&vembs[z]);
       free(vembs), free(gimgs);
-      http_error(j->fd, 400, "invalid_request_error",
-                 "the prompt with %zu image(s) has %u tokens; the context is %u (--ctx)", j->n_img_urls, j->prompt.n, O.ctx);
-      tel_finish(j, TEL_ERROR, NULL);
+      const int failed = http_error(j->fd, 400, "invalid_request_error",
+                                    "the prompt with %zu image(s) has %u tokens; the context is %u (--ctx)", j->n_img_urls, j->prompt.n, O.ctx);
+      tel_finish(j, failed ? TEL_CANCELLED : TEL_ERROR, NULL);
       return;
     }
     uint32_t room = O.ctx - used;
@@ -1161,7 +1176,7 @@ static void run_job(job *j) {
       if (n_calls) sb_puts(&b, ",\"tool_calls\":"), sb_add(&b, calls.p, calls.n);
     }
     sb_printf(&b, "},\"finish_reason\":\"%s\"}],\"usage\":%s}", fin, us.p);
-    http_reply(j->fd, 200, "application/json", b.p, b.n);
+    if (http_reply(j->fd, 200, "application/json", b.p, b.n)) j->dead = 1;
     sb_free(&b);
   }
   sb_free(&calls), sb_free(&us);
