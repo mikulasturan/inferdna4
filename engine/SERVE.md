@@ -123,6 +123,7 @@ python scripts/inkling2_dspark_convert.py mtp.safetensors config.json \
 | Method and path | Description |
 |---|---|
 | `GET /health` | Returns `{"status":"ok"}`. The key is not checked |
+| `GET /dashboard`, `GET /metrics` | Live telemetry (page and JSON). Served only on a loopback bind, the key is not checked; see Dashboard and /metrics |
 | `GET /v1/models` | Returns one model, with its `context_length` (the `--ctx` value) |
 | `POST /v1/chat/completions` | Chat. Supports `messages`, `stream`, `stream_options.include_usage`, `max_tokens` (or `max_completion_tokens`), `temperature`, `top_p`, `top_k`, `seed`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`), `reasoning_budget` (request override, 0 for unlimited; Qwen thinking only), `chat_template_kwargs.enable_thinking`, `tools`, `tool_choice` (only `"none"` is recognized). `n` other than 1 returns HTTP 400 |
 
@@ -260,6 +261,25 @@ When streaming, the last chunk, the one with `finish_reason`, also carries `usag
 Open WebUI shows the whole `usage` in the tooltip of the ⓘ icon under the answer.
 Each output token is its own chunk, and a sender thread spreads the tokens of one MTP step (several come out of one verify pass at once) evenly over the time a step takes, so text arrives one token at a time at the decoding rate; a token waits at most about one step, and what is left goes at once when the next step's tokens come. The first content chunk after the reasoning also carries the held-back `</think>` tokens. `IE_STREAM_PACE=0`: one chunk per step, sent as soon as the step ends. Check: `python tools/serve_stream_check.py --port PORT` against a running server.
 Every streamed chunk also has a top-level `n_tokens`: the output tokens so far. Other clients ignore it; an Open WebUI filter can turn it into a live tokens-per-second line above the answer.
+
+### Dashboard and /metrics
+
+When the server's actual IPv4 listen address (the `--host` value, never the `Host` header) is loopback, that is in `127.0.0.0/8`, `ie-serve` also serves two telemetry routes on the same port: `GET /dashboard`, a self-contained live page (inline HTML, no build step, no external requests), and `GET /metrics`, the same snapshot as JSON. Both work with the `/v1` prefix too.
+
+Both routes need no key, even when `--api-key` is set: a local browser opens `http://127.0.0.1:8000/dashboard` without a key while inference still requires one. On any other bind (`0.0.0.0`, a Tailscale address) neither route is mounted: a valid key gets HTTP 404 there (a keyless request first hits the normal key check, 401), so changing the inference bind never leaks usage metadata to the network. Responses never contain prompt or answer text, and counters and history start over at every server start.
+
+`/metrics` keeps the speed subset of the Strata TUI's `metrics_view` ([`live_status.py` at `5e2b31f`](https://github.com/Ayshinko/strata-tui/blob/5e2b31fc82b9cdf3b2c85aea7396352758ebf916/live_status.py)) under its key names, so that parsing logic keeps working — it is a payload contract, not the full Strata API:
+
+| Field | Meaning |
+|---|---|
+| `live.state` | `idle`, `reading`, `generating`, `queued` or `error` |
+| `live.tok_s` | Decode speed of the active request (tokens/s); `null` outside decode or before a timed sample |
+| `totals.output_tokens`, `totals.decode_ms` | Session totals of finished requests; Strata derives the session speed as output tokens divided by decode seconds |
+| `requests` | Terminal requests, newest first (`requests[0]` is the newest); each has `decode_tok_s`, `ended_at_s` (Unix seconds), `status` (`completed`, `cancelled` or `error`), `duration_ms`, `prompt_tokens`, `cached_tokens`, `output_tokens` and `speculative_tokens_per_step` (tokens obtained per draft step, a throughput, not an accepted share) |
+
+The ie-serve additions are grouped in the sibling `ie_serve` object: `requests_total`, `prompt_tokens_total`, `cached_tokens_total`, `queue_depth` (requests waiting, the active one excluded), `context_tokens` (the `--ctx` value), `uptime_s`, `cache_hit_rate` (cached prompt tokens / prompt tokens), `prompt_progress` (restored plus processed prompt tokens over the final prompt, during prefill) and `context_fill` (prompt plus output tokens over the context), plus `experts_in_vram`: the H38 outer expert cache (active layers, slots per layer, allocated expert-slab bytes, lifetime hits and misses, hit rate, DMA bytes, waves, subbatches), `null` on a CPU run and when H38 is off. A value that was not measured is `null`, never `0`, and the JSON never contains NaN or infinity.
+
+The page polls `/metrics` on its own origin every 1.5 s (`Cache-Control: no-store`, one poll in flight); a failed or 5-second-timed-out poll marks the retained snapshot disconnected/stale, and it recovers without a manual refresh. Unavailable values show as an em dash.
 
 ## 4. Connecting Open WebUI
 
