@@ -31,8 +31,8 @@ $(B)/ie-run: $(SRC) $(HDR) | $(B)
 
 # ie-serve: the OpenAI-compatible HTTP server (SERVE.md). Image input decodes
 # PNG and JPEG with libpng/libjpeg outside Windows.
-SERVE_SRC = $(ENGINE_SRC) src/tok.c src/json.c src/chat.c src/vision.c src/serve.c
-SERVE_HDR = $(HDR) src/tok.h src/tok_unicode.h src/json.h src/chat.h src/vision.h
+SERVE_SRC = $(ENGINE_SRC) src/tok.c src/json.c src/chat.c src/vision.c src/telemetry.c src/serve.c
+SERVE_HDR = $(HDR) src/tok.h src/tok_unicode.h src/json.h src/chat.h src/vision.h src/telemetry.h
 $(B)/ie-serve: $(SERVE_SRC) $(SERVE_HDR) | $(B)
 	$(CC) $(CFLAGS) -o $@ $(SERVE_SRC) $(LDLIBS) -lpthread -lpng -ljpeg
 
@@ -165,12 +165,14 @@ $(B)/vision_cache_test: tests/vision_cache_test.c src/vision.c src/vision.h | $(
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/vision_cache_test.c $(LDLIBS) -lpthread -lpng -ljpeg -Wl,--gc-sections
 $(B)/mrope_restore_test: tests/mrope_restore_test.c src/gen.c src/gen.h src/common.c | $(B)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/mrope_restore_test.c src/common.c $(LDLIBS) -lpthread -Wl,--gc-sections
+$(B)/telemetry_test: tests/telemetry_test.c src/telemetry.c src/telemetry.h src/json.c src/json.h | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/telemetry_test.c src/telemetry.c src/json.c $(LDLIBS) -lpthread
 
 MODELS = $(B)/tiny-qwen2.gguf $(B)/tiny-llama.gguf $(B)/tiny-llama-k.gguf $(B)/tiny-flint.gguf
 $(MODELS) &: tools/make_tiny_gguf.py | $(B)
 	$(PYTHON) tools/make_tiny_gguf.py $(B)
 
-test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_test $(B)/vision_cache_test $(B)/mrope_restore_test $(B)/cache_check $(MODELS)
+test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_test $(B)/vision_cache_test $(B)/mrope_restore_test $(B)/telemetry_test $(B)/cache_check $(MODELS)
 	@echo "== laws_test (the laws of laws/ie_laws.cpp on random inputs)"
 	./$(B)/laws_test
 	@echo "== kernel_test (CPU GEMV vs plain dot products, repack vs GGUF)"
@@ -183,6 +185,8 @@ test: all $(B)/laws_test $(B)/kernel_test $(B)/ext_test $(B)/vocab_shortlist_tes
 	./$(B)/vision_cache_test
 	@echo "== mrope_restore_test (vision RoPE rows do not leak into text)"
 	./$(B)/mrope_restore_test
+	@echo "== telemetry_test (the /metrics contract: pinned fields, nulls, rates)"
+	./$(B)/telemetry_test
 	@echo "== tiny qwen2: CPU backend vs numpy reference"
 	./$(B)/ie-run $(B)/tiny-qwen2.gguf --tokens 5,200,17,42,299,256 --n 10 --dump-logits $(B)/qwen2.logits
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/ref_forward.py $(B)/tiny-qwen2.gguf $(B)/qwen2.logits --mode q8 --tol-median 1e-5 --tol 2e-3

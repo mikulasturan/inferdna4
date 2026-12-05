@@ -3,6 +3,8 @@
  *            [--api-key KEY] [--ctx 8192] [--draft D] ...   (--help: all options)
  * Endpoints:
  *   GET  /health                  {"status":"ok"}
+ *   GET  /dashboard               the live telemetry dashboard (a loopback bind only)
+ *   GET  /metrics                 telemetry as JSON (a loopback bind only)
  *   GET  /v1/models               the one model
  *   POST /v1/chat/completions     messages -> the Qwen chat template -> tokens;
  *                                 "stream": true gives server-sent events (SSE)
@@ -27,6 +29,7 @@
 #include "chat.h"
 #include "json.h"
 #include "model.h"
+#include "telemetry.h"
 #include "tok.h"
 #include "vision.h"
 
@@ -163,6 +166,7 @@ typedef struct job {
   size_t rp;           /* the bytes of that opening: 8 ("<think>\n", Qwen: the prompt's), 7 ("<think>", flint) */
   int content_started; /* split reasoning: a content character after </think> was sent */
   volatile int dead;   /* a write failed (the engine thread's or, paced, the sender thread's) */
+  int tel_gen;         /* telemetry: the decode boundary passed, the answer is generating */
   double pace_last;    /* paced streaming: when the last step's tokens came (0: none yet) */
   /* Inkling-2 response block extraction (shared by streaming and non-streaming) */
   int ink_st;          /* 0: header/between blocks, 1: thinking, 2: text, 3: tool_json, 4: plain fallback */
@@ -199,6 +203,7 @@ static pthread_cond_t QC = PTHREAD_COND_INITIALIZER, READY = PTHREAD_COND_INITIA
 static job *QH, *QT;
 static int QN, BUSY, IS_READY;
 static unsigned long NEXT_RID;
+static int TEL_ROUTES; /* GET /dashboard and /metrics: mounted only when the listen address is loopback */
 
 /* ---- socket helpers ---- */
 static int send_all(int fd, const char *p, size_t n) {
@@ -224,14 +229,15 @@ static const char *status_text(int code) {
   default: return "Error";
   }
 }
-static void http_reply(int fd, int code, const char *ctype, const char *body, size_t n) {
+static void http_reply_cc(int fd, int code, const char *ctype, const char *cache, const char *body, size_t n) {
   sbuf h = {0};
-  sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", code, status_text(code),
-            ctype, n);
+  sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n%s%s%sConnection: close\r\n\r\n", code, status_text(code), ctype, cache ? "Cache-Control: " : "",
+            cache ? cache : "", cache ? "\r\n" : "");
   send_all(fd, h.p, h.n);
   if (n) send_all(fd, body, n);
   sb_free(&h);
 }
+static void http_reply(int fd, int code, const char *ctype, const char *body, size_t n) { http_reply_cc(fd, code, ctype, NULL, body, n); }
 static void http_error(int fd, int code, const char *type, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static void http_error(int fd, int code, const char *type, const char *fmt, ...) {
   char msg[512];
@@ -868,6 +874,7 @@ static void flush_text(job *j, int final) {
 }
 static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
   job *j = ctx;
+  if (n && !j->tel_gen) j->tel_gen = 1, tel_generating(); /* the decode boundary: telemetry sees the answer generating */
   const int pace = PACE && j->stream;
   double t0 = 0, gap = 0;
   if (pace) { /* this step's tokens go out evenly over about the time a step takes */
@@ -927,9 +934,30 @@ static void hit_note(const gen_stats *st) {
   if (every > 0 && HIT_WIN[0] >= (uint64_t)every) hit_log();
 }
 
+/* ---- telemetry: what the engine thread publishes of each admitted request ---- */
+/* how an admitted request ended: an observed disconnect or a failed write is
+ * cancelled, a response-processing failure is an error, everything else (stop,
+ * length, tool calls) completed; an unobserved disconnect is not guessed */
+static tel_status tel_outcome(const job *j) {
+  if (j->finish == 2 || j->dead) return TEL_CANCELLED;
+  return j->ink_stream_invalid ? TEL_ERROR : TEL_DONE;
+}
+/* the terminal row: gs holds what the engine measured (NULL: the request never
+ * got to generation, so the row reports null and adds nothing to the totals) */
+static void tel_finish(job *j, tel_status status, const gen_stats *gs) {
+  tel_term t = {.status = status, .measured = gs != NULL};
+  if (gs) {
+    t.prompt_tokens = gs->n_prompt, t.cached_tokens = gs->cached, t.output_tokens = j->n_tok;
+    t.n_out = gs->n_out, t.steps = gs->steps, t.decode_ms = gs->gen_ms;
+  }
+  tel_terminal(&t);
+}
+
 static void run_job(job *j) {
+  tel_dequeue(); /* the engine took it: the waiting count drops, the active request starts reading */
   if (peer_gone(j->fd)) { /* gone while it waited in the queue */
     fprintf(stderr, "[%lu] client gone before the start\n", j->rid);
+    tel_finish(j, TEL_CANCELLED, NULL);
     return;
   }
   vision_emb *vembs = NULL;
@@ -950,6 +978,7 @@ static void run_job(job *j) {
         for (size_t z = 0; z < k; z++) vision_emb_free(&vembs[z]);
         free(vembs), free(gimgs);
         http_error(j->fd, 400, "invalid_request_error", "image %zu: %s", k + 1, verr);
+        tel_finish(j, TEL_ERROR, NULL); /* vision preparation failed: an error row, nothing measured */
         return;
       }
     }
@@ -978,6 +1007,7 @@ static void run_job(job *j) {
       free(vembs), free(gimgs);
       http_error(j->fd, 400, "invalid_request_error",
                  "the prompt with %zu image(s) has %u tokens; the context is %u (--ctx)", j->n_img_urls, j->prompt.n, O.ctx);
+      tel_finish(j, TEL_ERROR, NULL);
       return;
     }
     uint32_t room = O.ctx - used;
@@ -999,6 +1029,7 @@ static void run_job(job *j) {
         for (size_t z = 0; z < j->n_img_urls; z++) vision_emb_free(&vembs[z]);
         free(vembs), free(gimgs);
         j->gp.imgs = NULL, j->gp.n_imgs = 0;
+        tel_finish(j, TEL_CANCELLED, NULL); /* the first write failed: a cancelled row, nothing measured */
         return;
       }
     } else {
@@ -1006,6 +1037,7 @@ static void run_job(job *j) {
         for (size_t z = 0; z < j->n_img_urls; z++) vision_emb_free(&vembs[z]);
         free(vembs), free(gimgs);
         j->gp.imgs = NULL, j->gp.n_imgs = 0;
+        tel_finish(j, TEL_CANCELLED, NULL);
         return;
       }
       sse_chunk(j, NULL, 0, NULL); /* the role */
@@ -1120,6 +1152,7 @@ static void run_job(job *j) {
   if (n_calls) fprintf(stderr, ", %d tool calls", n_calls);
   fprintf(stderr, ", %s\n", j->finish == 2 ? "client gone" : fin);
   if (j->finish != 2 && st.n_prompt) hit_note(&st);
+  tel_finish(j, tel_outcome(j), &st); /* the terminal row: the outcome the response shows, the numbers the engine measured */
 }
 
 static void job_free(job *j) {
@@ -1909,6 +1942,7 @@ static void handle_chat(int fd, const request *r) {
   if (QT) QT->next = j;
   else QH = j;
   QT = j, QN++;
+  tel_admit(); /* the one lifetime count, under the queue lock, before the engine can take it */
   const int waiting = QN - 1 + BUSY;
   pthread_cond_signal(&QC);
   pthread_mutex_unlock(&QM);
@@ -1942,6 +1976,16 @@ static void *conn_main(void *arg) {
   } else if (!strcmp(p, "/health")) {
     const char *b = "{\"status\":\"ok\"}";
     http_reply(fd, 200, "application/json", b, strlen(b));
+  } else if (TEL_ROUTES && (!strcmp(p, "/dashboard") || !strcmp(p, "/metrics"))) { /* keyless, on a loopback bind only */
+    if (strcmp(r.method, "GET")) http_error(fd, 405, "invalid_request_error", "use GET");
+    else {
+      const int dash = !strcmp(p, "/dashboard");
+      sbuf b = {0};
+      if (dash) tel_dashboard(&b);
+      else tel_metrics(&b);
+      http_reply_cc(fd, 200, dash ? "text/html; charset=utf-8" : "application/json", "no-store", b.p, b.n);
+      sb_free(&b);
+    }
   } else if (O.api_key && (strncmp(r.auth, "Bearer ", 7) || !same_secret(r.auth + 7, O.api_key))) {
     http_error(fd, 401, "authentication_error", "missing or wrong API key (Authorization: Bearer KEY)");
   } else if (!strcmp(p, "/models")) {
@@ -2052,6 +2096,8 @@ int main(int argc, char **argv) {
   const int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
   ie_setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (bind(ls, (struct sockaddr *)&sa, sizeof sa)) ie_die("bind %s:%d: %s", O.host, O.port, strerror(errno));
+  TEL_ROUTES = (ntohl(sa.sin_addr.s_addr) >> 24) == 127; /* 127.0.0.0/8: the actual listen address, never the Host header */
+  tel_start(O.ctx); /* telemetry starts with the server; its history ends with the process */
   if (!O.api_key && strcmp(O.host, "127.0.0.1"))
     fprintf(stderr, "warning: listening on %s without --api-key: every device that can reach this address can use the model\n", O.host);
 
