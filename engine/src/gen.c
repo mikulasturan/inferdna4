@@ -2762,6 +2762,14 @@ static const float *img_row_at(const gen_img *imgs, uint32_t n_imgs, uint32_t di
   return NULL;
 }
 
+/* Where prefill_range reports its progress: fn(ctx, done, total) after each chunk
+ * the KV cache takes, total the final prompt tokens (NULL fn: nowhere reported). */
+typedef struct {
+  gen_prog fn;
+  void *ctx;
+  uint32_t total;
+} prefill_prog;
+
 /* The prompt tokens toks[start .. end) at their positions, in chunks (GPU),
  * as prefill does but from any start: the MTP h input for start (row 0 of
  * mtp_h) is already set. When need_last == 0 (intermediate checkpoint spans)
@@ -2769,7 +2777,8 @@ static const float *img_row_at(const gen_img *imgs, uint32_t n_imgs, uint32_t di
  * skipped, and runs MTP catch-up via sec = 4 (async KV-only). Returns the
  * greedy token after the last one when need_last != 0; *hrow: row T - 1. */
 static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, uint32_t start, uint32_t end, uint32_t chunk,
-                              int mtp, int need_last, uint32_t *hrow, const gen_img *imgs, uint32_t n_imgs, uint32_t dim) {
+                              int mtp, int need_last, uint32_t *hrow, const gen_img *imgs, uint32_t n_imgs, uint32_t dim,
+                              const prefill_prog *pg) {
   if (chunk > g->T) chunk = g->T;
   if (chunk < 1u) chunk = 1u;
   uint32_t *a = need_last ? malloc((size_t)chunk * 4) : NULL, last = 0, T = 1;
@@ -2801,6 +2810,7 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
       b->copy_rows(b, g->mtp_h, 0, g->h_out, T - 1, 1);
     }
     b->ext_rows = NULL;
+    if (pg->fn) pg->fn(pg->ctx, p0 + T, pg->total); /* a prefill work boundary: this chunk's KV is in place */
   }
   free(erows);
   free(a);
@@ -5803,15 +5813,17 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
       if (mkind[k] == GEN_CK_SPLIT && p->sys_end && mk[k] < p->sys_end) dp_learn_add(c, p->sys_end - mk[k]);
   } else if (!ephem) c->n_ck = 0, c->kv_n = 0, free(c->kv_imgs), c->kv_imgs = NULL, c->kv_n_imgs = 0; /* a run without the cache changes all positions */
   defer_ck_ctx dck = {c, p->emit, p->ctx, 0u, hbuf, 0};
+  const prefill_prog pg = {p->prog, p->pctx, n_prompt};
+  if (p->prog) p->prog(p->pctx, S, n_prompt); /* the prompt length is known: progress starts at what the cache restored */
   if (b->run) { /* GPU: chunks */
     if (!ephem && b->kv_trim) b->kv_trim(b, n_prompt > S ? n_prompt : S);
     if (b->kv_io && n_prompt) b->kv_io(b, 0, n_prompt, 0, NULL); /* pre-map full prompt KV capacity once across all checkpoint segments */
     if (!S && mtp) b->copy_rows(b, g->mtp_h, 0, -1, 0, 1); /* h(-1) = 0 */
-    if (!cache_run) first = prefill_range(b, g, prompt, 0, n_prompt, p->chunk, mtp, 1, &hrow, p->imgs, p->n_imgs, c->m->dim); /* as ie-run */
+    if (!cache_run) first = prefill_range(b, g, prompt, 0, n_prompt, p->chunk, mtp, 1, &hrow, p->imgs, p->n_imgs, c->m->dim, &pg); /* as ie-run */
     else { /* up to each checkpoint, then all but the last token, its checkpoint, then the last token */
       uint32_t from = S;
       for (uint32_t i = 0; i < nm; i++) {
-        prefill_range(b, g, prompt, from, mk[i], p->chunk, mtp, 0, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        prefill_range(b, g, prompt, from, mk[i], p->chunk, mtp, 0, &hrow, p->imgs, p->n_imgs, c->m->dim, &pg);
         ck_save(c, mk[i], mkind[i], hbuf);
         from = mk[i];
       }
@@ -5820,14 +5832,14 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
                                   from < n_prompt - 1u && ck_at(c, n_prompt - 1u) < 0;
       if (defer_prompt_ck) {
         /* R38 (H42): fold final token into prefill chunk (-8 ms T=1 pass) and defer GEN_CK_PROMPT post-token-1 */
-        first = prefill_range(b, g, prompt, from, n_prompt, p->chunk, mtp, 2, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        first = prefill_range(b, g, prompt, from, n_prompt, p->chunk, mtp, 2, &hrow, p->imgs, p->n_imgs, c->m->dim, &pg);
         dck.ck_pos = n_prompt - 1u;
         dck.ck_hbuf = hbuf;
         dck.pending = 1;
       } else {
-        if (n_prompt - 1 > from) prefill_range(b, g, prompt, from, n_prompt - 1, p->chunk, mtp, 0, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        if (n_prompt - 1 > from) prefill_range(b, g, prompt, from, n_prompt - 1, p->chunk, mtp, 0, &hrow, p->imgs, p->n_imgs, c->m->dim, &pg);
         if (ck_at(c, n_prompt - 1) < 0) ck_save(c, n_prompt - 1, GEN_CK_PROMPT, hbuf);
-        first = prefill_range(b, g, prompt, n_prompt - 1, n_prompt, p->chunk, mtp, 1, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        first = prefill_range(b, g, prompt, n_prompt - 1, n_prompt, p->chunk, mtp, 1, &hrow, p->imgs, p->n_imgs, c->m->dim, &pg);
       }
     }
     static int cache_dbg = -1;

@@ -63,6 +63,11 @@ typedef struct {
 /* Called with new output tokens, in order. Returns nonzero to end the
  * generation (a stop token, or the client is gone). */
 typedef int (*gen_emit)(void *ctx, const uint32_t *toks, uint32_t n);
+/* Prefill progress (or NULL): fn(ctx, done, total) reports the prompt tokens ready
+ * for generation out of the final prompt length total. It first reports the prefix
+ * the prompt cache restored, once that basis is known, then again at each prefill
+ * chunk the KV cache takes. */
+typedef void (*gen_prog)(void *ctx, uint32_t done, uint32_t total);
 
 double now_ms(void);
 /* The number of candidates: top_k, or (top_p < 1) the 1000 largest, or all. */
@@ -144,6 +149,8 @@ typedef struct {
   uint32_t n_imgs;
   gen_emit emit;
   void *ctx;
+  gen_prog prog; /* optional prefill progress (NULL: none reported) */
+  void *pctx;
 } gen_params;
 
 typedef struct {

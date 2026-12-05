@@ -235,6 +235,154 @@ static void test_states(void) {
   check_ie_num("queue_depth", 0.0, "states: queue depth returns to 0 when the queue empties");
 }
 
+/* ---- ticket 3: one poll of one live field of a sub-object ---- */
+/* want < 0: any nonnegative number passes (the field's type and range, not its value) */
+static void check_num(const char *obj, const char *key, double want, const char *msg) {
+  char err[128] = "";
+  jval *m = poll_metrics(err, sizeof err);
+  const jval *o = m_obj(m, obj), *v = o ? json_get(o, key) : NULL;
+  const int ok = v && v->t == J_NUM && (want < 0 ? v->num >= 0.0 : fabs(v->num - want) <= 1e-3);
+  CHECK(ok, msg);
+  if (!ok) fprintf(stderr, "  %s.%s is %s\n", obj, key, v && v->t == J_NUM ? "" : "not a number");
+  json_free(m);
+}
+static void check_null(const char *obj, const char *key, const char *msg) {
+  char err[128] = "";
+  jval *m = poll_metrics(err, sizeof err);
+  const int ok = m && m_is_null(m_obj(m, obj), key);
+  CHECK(ok, msg);
+  if (!ok) fprintf(stderr, "  %s.%s is not null\n", obj, key);
+  json_free(m);
+}
+
+/* A prompt of 2048 tokens, 512 of them restored from the prompt cache: prompt
+ * progress credits the restored prefix, then advances at prefill boundaries. */
+static void test_prompt_progress(void) {
+  restart(8192, 200.0, 1700000400L);
+  tel_admit();
+  check_null("ie_serve", "prompt_progress", "prompt progress: null while a request only waits in the queue");
+  tel_dequeue();
+  check_null("ie_serve", "prompt_progress", "prompt progress: null while the final prompt length is unknown");
+  tel_prefill(512, 2048); /* the checkpoint's 512 positions are ready, nothing computed again */
+  check_num("ie_serve", "prompt_progress", 0.25, "prompt progress: the restored prefix counts before any new work");
+  tel_prefill(1024, 2048); /* a chunk of the new prompt is prefilled */
+  check_num("ie_serve", "prompt_progress", 0.5, "prompt progress: a prefill chunk boundary advances it");
+  tel_prefill(2048, 2048);
+  check_num("ie_serve", "prompt_progress", 1.0, "prompt progress: the whole prompt prefilled is 1");
+  tel_prefill(9000, 2048); /* more ready than the prompt holds: clamped */
+  check_num("ie_serve", "prompt_progress", 1.0, "prompt progress: clamped to 1");
+  tel_prefill(300, 0); /* the final prompt length is not known: no fraction to report */
+  check_null("ie_serve", "prompt_progress", "prompt progress: null again with an unknown final prompt length");
+  tel_prefill(2048, 2048);
+  tel_generating(); /* the decode boundary: prompt progress is a reading measure */
+  check_null("ie_serve", "prompt_progress", "prompt progress: null while generating");
+  terminal(TEL_DONE, 1, 2048, 512, 40, 40, 0, 800.0);
+  check_null("ie_serve", "prompt_progress", "prompt progress: null once the request is over");
+  sbuf raw = {0};
+  tel_metrics(&raw);
+  CHECK(no_nan_inf(raw.p), "prompt progress: the emitted JSON contains no NaN or infinity");
+  sb_free(&raw);
+}
+
+/* Decoding an answer whose first token came at 301.0: live speed appears with
+ * the first usable timed sample and averages since decode began. */
+static void test_live_speed(void) {
+  restart(4096, 300.0, 1700000500L);
+  tel_admit();
+  tel_dequeue();
+  tel_prefill(1000, 1000);
+  check_null("live", "tok_s", "live speed: null while reading (no decode running)");
+  clk(301.0, 1700000501L);
+  tel_generating(); /* the decode boundary: the first token came out */
+  tel_decode(0);    /* no output token published yet */
+  check_null("live", "tok_s", "live speed: null just after entering generating, with no output token yet");
+  tel_decode(1); /* the same clock instant: zero measured decode time */
+  check_null("live", "tok_s", "live speed: null with zero decode time");
+  clk(301.0005, 1700000501L);
+  tel_decode(1);
+  check_null("live", "tok_s", "live speed: null for a decode time too small to measure speed by");
+  clk(306.0, 1700000506L);
+  tel_decode(25);
+  check_num("live", "tok_s", 5.0, "live speed: 25 tokens 5 s after decode began is 5 tok/s");
+  check_num("live", "tok_s", -1.0, "live speed: live.tok_s is a number once the decode has a timed sample");
+  clk(307.0, 1700000507L);
+  tel_decode(45);
+  check_num("live", "tok_s", 7.5, "live speed: averaged since decode began, not the last batch alone");
+  clk(320.0, 1700000520L); /* time passes with no new boundary: a poll reports the last published one */
+  check_num("live", "tok_s", 7.5, "live speed: a poll derives nothing, it repeats the last published boundary");
+  terminal(TEL_DONE, 1, 1000, 0, 45, 45, 0, 6000.0);
+  check_null("live", "tok_s", "live speed: null once the request is over");
+  tel_admit();
+  tel_dequeue();
+  check_null("live", "tok_s", "live speed: null for the next request while it reads");
+  sbuf raw = {0};
+  tel_metrics(&raw);
+  CHECK(no_nan_inf(raw.p), "live speed: the emitted JSON contains no NaN or infinity");
+  sb_free(&raw);
+}
+
+/* A 1024-token prompt in a 2048-token configured context, decoded with a
+ * drafter: the verify room it holds back is not context used. */
+static void test_context_fill(void) {
+  restart(2048, 500.0, 1700000700L);
+  tel_admit();
+  tel_dequeue();
+  check_null("ie_serve", "context_fill", "context fill: null while the progress basis is unknown");
+  tel_prefill(320, 1024);
+  check_num("ie_serve", "context_fill", 0.15625, "context fill: the prompt positions ready over the configured context");
+  tel_prefill(1024, 1024); /* prefill done */
+  check_num("ie_serve", "context_fill", 0.5, "context fill: the whole prompt after prefill, not only the new work");
+  clk(501.0, 1700000701L);
+  tel_generating();
+  tel_decode(0);
+  check_num("ie_serve", "context_fill", 0.5, "context fill: prompt only at the decode boundary");
+  clk(502.0, 1700000702L);
+  tel_decode(128);
+  check_num("ie_serve", "context_fill", 0.5625, "context fill: prompt tokens plus the output tokens so far");
+  { /* one poll: the denominator is ie_serve.context_tokens itself, verify room excluded (a room of 8 would move it) */
+    char err[128] = "";
+    jval *m = poll_metrics(err, sizeof err);
+    const jval *ie = m_obj(m, "ie_serve");
+    const double ctx = m_num(ie, "context_tokens"), fill = m_num(ie, "context_fill");
+    CHECK(m && ctx == 2048.0 && fabs(fill - (1024.0 + 128.0) / ctx) < 1e-3 && fabs(fill - (1024.0 + 128.0 + 8.0) / (ctx - 8.0)) > 1e-3,
+          "context fill: divided by the configured context, ignoring the speculative verify room");
+    json_free(m);
+  }
+  clk(503.0, 1700000703L);
+  tel_decode(1600); /* the context holds no more than this: fill would be 1.28 */
+  check_num("ie_serve", "context_fill", 1.0, "context fill: clamped to 1");
+  terminal(TEL_DONE, 1, 1024, 0, 1600, 1600, 0, 2000.0);
+  check_null("ie_serve", "context_fill", "context fill: null after the request, never the retained cache");
+  check_ie_num("context_tokens", 2048.0, "context fill: ie_serve.context_tokens keeps reporting the configured context");
+}
+
+/* The pinned live-field types mid-request: live.state is one of the four words, the
+ * three measured live fields are null or a number, never a string or an object. */
+static void test_live_field_types(void) {
+  char err[128] = "";
+  restart(4096, 700.0, 1700000900L);
+  tel_admit();
+  tel_dequeue();
+  tel_prefill(64, 200);
+  jval *m = poll_metrics(err, sizeof err);
+  const jval *live = m_obj(m, "live"), *ie = m_obj(m, "ie_serve");
+  const jval *prog = ie ? json_get(ie, "prompt_progress") : NULL, *fill = ie ? json_get(ie, "context_fill") : NULL;
+  const char *st = m_str(live, "state");
+  CHECK(st && (!strcmp(st, "idle") || !strcmp(st, "queued") || !strcmp(st, "reading") || !strcmp(st, "generating")),
+        "field types: live.state is one of the four pinned words");
+  CHECK(m_is_null(live, "tok_s"), "field types: live.tok_s is null before the decode has a timed sample");
+  CHECK(prog && prog->t == J_NUM && prog->num >= 0.0 && prog->num <= 1.0, "field types: ie_serve.prompt_progress is a number in [0,1] while reading");
+  CHECK(fill && fill->t == J_NUM && fill->num >= 0.0 && fill->num <= 1.0, "field types: ie_serve.context_fill is a number in [0,1] while reading");
+  json_free(m);
+  clk(701.0, 1700000901L);
+  tel_generating();
+  clk(702.0, 1700000902L);
+  tel_decode(10);
+  check_state("generating", "field types: live.state is generating while the model decodes");
+  check_num("live", "tok_s", -1.0, "field types: live.tok_s is a nonnegative number while decoding");
+  terminal(TEL_DONE, 1, 200, 0, 10, 10, 0, 1000.0);
+}
+
 static void test_outcomes(void) {
   char err[128] = "";
   restart(2048, 10.0, 1700000200L);
@@ -347,6 +495,10 @@ static void test_dashboard(void) {
   CHECK(h.p && strstr(h.p, "no-store") != NULL, "dashboard: polls ask for a fresh no-store snapshot");
   CHECK(h.p && strstr(h.p, "1500") != NULL && strstr(h.p, "5000") != NULL, "dashboard: polls every 1.5 s with a 5 s timeout");
   CHECK(h.p && strstr(h.p, "\u2014") != NULL, "dashboard: unavailable values render as a dash");
+  CHECK(h.p && strstr(h.p, "prompt_progress") != NULL && strstr(h.p, "context_fill") != NULL,
+        "dashboard: the prompt-progress and context-fill bars read the live snapshot fields");
+  CHECK(h.p && strstr(h.p, "live.tok_s") != NULL, "dashboard: the live decode speed reads live.tok_s");
+  CHECK(h.p && strstr(h.p, "id='stale'") != NULL && strstr(h.p, "stale()") != NULL, "dashboard: a failed poll marks the snapshot disconnected");
   CHECK(h.p && strstr(h.p, "Recent requests") != NULL, "dashboard: the recent-requests table is on the page");
   sb_free(&h);
 }
@@ -356,6 +508,10 @@ int main(void) {
   test_idle();
   test_completed();
   test_states();
+  test_prompt_progress();
+  test_live_speed();
+  test_context_fill();
+  test_live_field_types();
   test_outcomes();
   test_rollover();
   test_dashboard();

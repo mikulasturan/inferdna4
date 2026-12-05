@@ -872,6 +872,13 @@ static void flush_text(job *j, int final) {
   }
   j->sent = e;
 }
+/* A prefill work boundary (gen.h gen_prog): the prompt tokens ready so far, of the
+ * final prompt count. The engine calls it at its own chunk boundaries, so telemetry
+ * is fed in batches and a poll never waits on it. */
+static void on_prefill(void *ctx, uint32_t done, uint32_t total) {
+  (void)ctx;
+  tel_prefill(done, total);
+}
 static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
   job *j = ctx;
   if (n && !j->tel_gen) j->tel_gen = 1, tel_generating(); /* the decode boundary: telemetry sees the answer generating */
@@ -903,6 +910,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     if (pace) PACE_DUE = (pace_first_fast() && j->n_tok == 1u) ? 0.0 : (t0 + gap * i), flush_text(j, 0); /* one chunk per token */
   }
   PACE_DUE = 0;
+  tel_decode(j->n_tok); /* the decode-batch boundary: live speed from the output tokens made so far */
   if (!pace) flush_text(j, 0);
   if (j->stream && j->tools && !FLINT && !INKLING2 && j->tc_at >= 0 && !j->dead) { /* the tool calls as they are written */
     if (j->tcs_pos == (size_t)-1) j->tcs_pos = (size_t)j->tc_at;
@@ -1050,6 +1058,7 @@ static void run_job(job *j) {
   if (j->think) sb_add(&j->all, "<think>\n", 8); /* the prompt opened <think>: the client sees the whole block (Open WebUI folds it) */
   flush_text(j, 0);
   j->gp.emit = on_tokens, j->gp.ctx = j;
+  j->gp.prog = on_prefill, j->gp.pctx = j; /* prompt progress from the engine's own prefill boundaries */
   gen_stats st;
   gen_run(&GC, j->prompt.v, j->prompt.n, &j->gp, &st);
   if (vembs) {

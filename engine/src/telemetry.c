@@ -29,7 +29,9 @@ typedef struct {
 typedef struct {
   int phase, depth, n_rows;
   double uptime_s;
-  uint32_t ctx;
+  uint32_t ctx, pf_done, pf_total; /* pf_total 0: the final prompt length is unknown */
+  uint32_t out;                    /* output tokens so far */
+  double live_tok_s;               /* the live decode speed (NAN: no usable sample) */
   uint64_t requests_total, prompt_tokens_total, cached_tokens_total, output_tokens_total;
   double decode_ms_total;
   tel_row row[TEL_HISTORY]; /* newest first */
@@ -39,6 +41,9 @@ typedef struct {
 static pthread_mutex_t TM = PTHREAD_MUTEX_INITIALIZER;
 static int T_STARTED, T_PHASE, T_DEPTH, T_N, T_HEAD; /* T_HEAD: the newest row */
 static uint32_t T_CTX;
+static uint32_t T_PF_DONE, T_PF_TOTAL; /* the active request's prefill work boundary (total 0: the final prompt length is unknown) */
+static uint32_t T_OUT;                /* output tokens published at the last decode-batch boundary */
+static double T_DEC_MONO, T_LIVE_TOKS; /* when decode began (0: not yet); the live decode speed (NAN: no usable sample) */
 static double T_START_MONO, T_DEQ_MONO;
 static uint64_t T_REQUESTS, T_PROMPT, T_CACHED, T_OUTPUT;
 static double T_DECODE_MS;
@@ -64,12 +69,21 @@ void tel_set_clock(tel_clock fn, void *ctx) {
   pthread_mutex_unlock(&TM);
 }
 
+/* The active request's published live work (prefill progress, output tokens, decode
+ * speed), back to nothing: a new request has no basis yet, and a finished one
+ * reports no retained cache occupancy and no speed. */
+static void tel_clear_live(void) {
+  T_PF_DONE = T_PF_TOTAL = 0;
+  T_OUT = 0, T_DEC_MONO = 0.0, T_LIVE_TOKS = NAN;
+}
+
 void tel_start(uint32_t context_tokens) {
   double mono;
   tel_now(&mono, NULL);
   pthread_mutex_lock(&TM);
   T_STARTED = 1, T_PHASE = PH_NONE, T_DEPTH = 0, T_N = 0, T_HEAD = 0;
   T_CTX = context_tokens;
+  tel_clear_live();
   T_START_MONO = mono, T_DEQ_MONO = 0.0;
   T_REQUESTS = T_PROMPT = T_CACHED = T_OUTPUT = 0;
   T_DECODE_MS = 0.0;
@@ -88,12 +102,41 @@ void tel_dequeue(void) {
   pthread_mutex_lock(&TM);
   if (T_DEPTH > 0) T_DEPTH--; /* the waiting count excludes the active request */
   T_PHASE = PH_READ, T_DEQ_MONO = mono;
+  tel_clear_live();
   pthread_mutex_unlock(&TM);
 }
 
 void tel_generating(void) {
+  double mono;
+  tel_now(&mono, NULL);
   pthread_mutex_lock(&TM);
-  if (T_PHASE == PH_READ) T_PHASE = PH_GEN; /* the decode boundary; idle cache work never comes here */
+  if (T_PHASE == PH_READ) T_PHASE = PH_GEN, T_DEC_MONO = mono; /* the decode boundary, and the instant the live speed averages from; idle cache work never comes here */
+  pthread_mutex_unlock(&TM);
+}
+
+/* A prefill work boundary: the engine publishes it at its existing chunk
+ * boundaries (periodic batches on CPU, never a lock per token), from the
+ * restored prompt-cache position onwards. */
+void tel_prefill(uint32_t done, uint32_t total) {
+  pthread_mutex_lock(&TM);
+  T_PF_DONE = done, T_PF_TOTAL = total;
+  pthread_mutex_unlock(&TM);
+}
+
+#define TEL_SAMPLE_S 1e-3 /* the shortest decode time a live speed may average over */
+/* A decode-batch boundary: out_tokens output tokens made so far, and the live
+ * decode speed averaged since decode began. It is published here and never
+ * re-derived by a poll, and stays null until the sample is usable: output tokens
+ * plus at least TEL_SAMPLE_S of measured decode time, so a request that just
+ * entered generating has no measurable speed and a poll of it shows a dash. */
+void tel_decode(uint32_t out_tokens) {
+  double mono;
+  tel_now(&mono, NULL);
+  pthread_mutex_lock(&TM);
+  if (T_PHASE == PH_READ) T_PHASE = PH_GEN, T_DEC_MONO = mono; /* the decode boundary, if tel_generating did not see it */
+  T_OUT = out_tokens;
+  const double dec_s = T_DEC_MONO > 0.0 && mono > T_DEC_MONO ? mono - T_DEC_MONO : 0.0;
+  T_LIVE_TOKS = out_tokens && dec_s >= TEL_SAMPLE_S ? (double)out_tokens / dec_s : NAN;
   pthread_mutex_unlock(&TM);
 }
 
@@ -124,6 +167,7 @@ void tel_terminal(const tel_term *t) {
     if (t->decode_ms > 0.0 && isfinite(t->decode_ms)) T_DECODE_MS += t->decode_ms;
   }
   T_PHASE = PH_NONE, T_DEQ_MONO = 0.0;
+  tel_clear_live(); /* a poll right after must not see the finished request's progress */
   pthread_mutex_unlock(&TM);
 }
 
@@ -135,6 +179,8 @@ static void tel_snapshot(tel_snap *s) {
   s->phase = T_STARTED ? T_PHASE : PH_NONE;
   s->depth = T_STARTED ? T_DEPTH : 0;
   s->ctx = T_CTX;
+  s->pf_done = T_PF_DONE, s->pf_total = T_PF_TOTAL;
+  s->out = T_OUT, s->live_tok_s = T_STARTED ? T_LIVE_TOKS : NAN;
   s->uptime_s = T_STARTED && mono > T_START_MONO ? mono - T_START_MONO : 0.0;
   s->requests_total = T_REQUESTS;
   s->prompt_tokens_total = T_PROMPT;
@@ -157,6 +203,9 @@ static const char *tel_state_str(const tel_snap *s) {
 static void tel_json_num(sbuf *b, double v, const char *fmt) { /* a finite number, or null */
   if (isfinite(v) && v >= 0.0) sb_printf(b, fmt, v);
   else sb_puts(b, "null");
+}
+static double tel_clamp01(double v) { /* a fraction, capped at 1: the published work can pass the end of the prompt */
+  return v > 1.0 ? 1.0 : v;
 }
 static void tel_json_u64(sbuf *b, uint64_t v) {
   char n[24];
@@ -188,7 +237,9 @@ void tel_metrics(sbuf *out) {
   tel_snapshot(&s);
   sb_puts(out, "{\"live\":{\"state\":\"");
   sb_puts(out, tel_state_str(&s));
-  sb_puts(out, "\",\"tok_s\":null},\"totals\":{\"output_tokens\":");
+  sb_puts(out, "\",\"tok_s\":");
+  tel_json_num(out, s.live_tok_s, "%.1f");
+  sb_puts(out, "},\"totals\":{\"output_tokens\":");
   tel_json_u64(out, s.output_tokens_total);
   sb_puts(out, ",\"decode_ms\":");
   tel_json_num(out, s.decode_ms_total, "%.1f");
@@ -208,7 +259,13 @@ void tel_metrics(sbuf *out) {
   tel_json_num(out, s.uptime_s, "%.1f");
   sb_puts(out, ",\"cache_hit_rate\":");
   tel_json_num(out, s.prompt_tokens_total ? (double)s.cached_tokens_total / (double)s.prompt_tokens_total : NAN, "%.4f");
-  sb_puts(out, ",\"prompt_progress\":null,\"context_fill\":null,\"experts_in_vram\":null}}");
+  const double prog = s.phase == PH_READ && s.pf_total ? tel_clamp01((double)s.pf_done / (double)s.pf_total) : NAN;
+  const double fill = s.phase != PH_NONE && s.pf_total && s.ctx ? tel_clamp01(((double)s.pf_done + (double)s.out) / (double)s.ctx) : NAN;
+  sb_puts(out, ",\"prompt_progress\":");
+  tel_json_num(out, prog, "%.4f");
+  sb_puts(out, ",\"context_fill\":");
+  tel_json_num(out, fill, "%.4f");
+  sb_puts(out, ",\"experts_in_vram\":null}}");
 }
 
 /* The /dashboard page: one self-contained file (inline CSS and JS, no build
