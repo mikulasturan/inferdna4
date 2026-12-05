@@ -255,6 +255,102 @@ static void check_null(const char *obj, const char *key, const char *msg) {
   json_free(m);
 }
 
+/* ---- ticket 4: the H38 outer expert cache the engine measured ---- */
+/* what the engine thread publishes at model readiness and at request termination */
+static void h38_on(uint32_t layers, uint32_t slots, uint64_t alloc, uint64_t hits, uint64_t misses, uint64_t dma, uint64_t waves, uint64_t subs) {
+  const tel_h38 h = {.on = 1, .layers = layers, .slots_per_layer = slots, .allocated_bytes = alloc, .hits = hits, .misses = misses,
+                     .dma_bytes = dma, .waves = waves, .subbatches = subs};
+  tel_h38_publish(&h);
+}
+static void h38_off(void) { /* a CPU run (no H38 at all), or H38 disabled */
+  const tel_h38 h = {0};
+  tel_h38_publish(&h);
+}
+/* want < 0: any nonnegative number (the field's type and range, not its value) */
+static void check_h38(const char *key, double want, const char *msg) {
+  char err[128] = "";
+  jval *m = poll_metrics(err, sizeof err);
+  const jval *e = m_obj(m_obj(m, "ie_serve"), "experts_in_vram"), *v = e ? json_get(e, key) : NULL;
+  const int ok = v && v->t == J_NUM && (want < 0 ? v->num >= 0.0 : fabs(v->num - want) <= 1e-4);
+  CHECK(ok, msg);
+  if (!ok) fprintf(stderr, "  experts_in_vram.%s is %s\n", key, v && v->t == J_NUM ? "another number" : "not a number");
+  json_free(m);
+}
+static void check_h38_null(const char *key, const char *msg) {
+  char err[128] = "";
+  jval *m = poll_metrics(err, sizeof err);
+  const jval *e = m_obj(m_obj(m, "ie_serve"), "experts_in_vram"), *v = e ? json_get(e, key) : NULL;
+  const int ok = e && v && v->t == J_NULL;
+  CHECK(ok, msg);
+  if (!ok) fprintf(stderr, "  experts_in_vram.%s is not null\n", key);
+  json_free(m);
+}
+/* is the whole section null (CPU, H38 disabled, or never published)? */
+static void check_h38_section(int want_null, const char *msg) {
+  char err[128] = "";
+  jval *m = poll_metrics(err, sizeof err);
+  const jval *ie = m_obj(m, "ie_serve"), *e = ie ? json_get(ie, "experts_in_vram") : NULL;
+  const int ok = e && (want_null ? e->t == J_NULL : e->t == J_OBJ);
+  CHECK(ok, msg);
+  if (!ok) fprintf(stderr, "  experts_in_vram is %s\n", e ? (e->t == J_NULL ? "null" : e->t == J_OBJ ? "an object" : "not an object or null") : "absent");
+  json_free(m);
+}
+
+/* The outer expert cache as the engine reported it: the live shape and the
+ * lifetime counters, hit rate over all lookups; disabled or a CPU run reports
+ * the whole section unavailable, never zeros. */
+static void test_h38(void) {
+  restart(8192, 700.0, 1700000900L);
+  check_h38_section(1, "h38: the section is null before the engine ever publishes it");
+  h38_off();
+  check_h38_section(1, "h38: a disabled cache (or a CPU run) reports the whole section null, not zeros");
+  check_h38_section(1, "h38: the unavailable state is the experts_in_vram key being null, not absent");
+  h38_on(12, 32, 507600000ULL, 0, 0, 0, 0, 0); /* enabled, no lookup yet */
+  check_h38_section(0, "h38: an enabled cache reports an object of its own values");
+  check_h38("layers", 12.0, "h38: layers is the number of cached outer layers");
+  check_h38("slots_per_layer", 32.0, "h38: slots_per_layer is slots per layer, not in total");
+  check_h38("allocated_bytes", 507600000.0, "h38: allocated_bytes is the expert-slab allocation");
+  check_h38("hits", -1.0, "h38: hits is a number even with no lookup yet");
+  check_h38("misses", 0.0, "h38: an enabled cache that never looked up reports a measured zero, not null");
+  check_h38("dma_bytes", 0.0, "h38: dma_bytes starts at a measured zero");
+  check_h38("waves", 0.0, "h38: waves starts at a measured zero");
+  check_h38("subbatches", 0.0, "h38: subbatches starts at a measured zero");
+  check_h38_null("hit_rate", "h38: hit_rate is null before any lookup");
+  h38_on(12, 32, 507600000ULL, 6000, 4000, 1099511627776ULL, 7, 21); /* 6000 hits of 10000 lookups, 1 GiB DMA */
+  check_h38("hits", 6000.0, "h38: lifetime hits are the cache's own count");
+  check_h38("misses", 4000.0, "h38: lifetime misses are the cache's own count");
+  check_h38("hit_rate", 0.6, "h38: hit_rate is hits over hits plus misses");
+  check_h38("dma_bytes", 1099511627776.0, "h38: dma_bytes counts the cache's own transfers in bytes");
+  check_h38("waves", 7.0, "h38: waves is the cache's own count");
+  check_h38("subbatches", 21.0, "h38: subbatches is the cache's own count");
+  {
+    sbuf raw = {0};
+    tel_metrics(&raw);
+    CHECK(strstr(raw.p, "\"dma_bytes\":1099511627776") != NULL, "h38: the byte and token counts are emitted as integers");
+    CHECK(no_nan_inf(raw.p), "h38: the emitted JSON contains no NaN or infinity");
+    sb_free(&raw);
+  }
+  h38_on(12, 32, 507600000ULL, 0, 5, 4096, 1, 1); /* only misses: a measured rate of zero */
+  check_h38("hit_rate", 0.0, "h38: lookups that all missed report a hit rate of zero, not null");
+  /* the snapshot changes nothing else: no count, no row, no live value */
+  tel_admit();
+  tel_dequeue();
+  tel_prefill(1024, 2048);
+  check_state("reading", "h38: publishing leaves the active request reading");
+  check_ie_num("requests_total", 1.0, "h38: publishing does not count a request");
+  check_num("ie_serve", "prompt_progress", 0.5, "h38: publishing does not disturb the live prompt progress");
+  check_h38("waves", 1.0, "h38: the published snapshot survives the polls between two publishes");
+  check_ie_num("requests_total", 1.0, "h38: polling the H38 section does not count a request");
+  terminal(TEL_DONE, 1, 2048, 512, 40, 40, 0, 800.0);
+  check_h38("waves", 1.0, "h38: a terminal outcome does not drop the H38 section");
+  check_ie_num("requests_total", 1.0, "h38: the terminal row is the only request the counters hold");
+  check_null("ie_serve", "prompt_progress", "h38: the live work still clears at the terminal, publish or not");
+  h38_off(); /* the next termination publishes what the backend says now: H38 went away */
+  check_h38_section(1, "h38: publishing the cache as off makes the section unavailable again");
+  restart(4096, 780.0, 1700000980L);
+  check_h38_section(1, "h38: a server restart clears the published section until readiness publishes it again");
+}
+
 /* A prompt of 2048 tokens, 512 of them restored from the prompt cache: prompt
  * progress credits the restored prefix, then advances at prefill boundaries. */
 static void test_prompt_progress(void) {
@@ -500,6 +596,11 @@ static void test_dashboard(void) {
   CHECK(h.p && strstr(h.p, "live.tok_s") != NULL, "dashboard: the live decode speed reads live.tok_s");
   CHECK(h.p && strstr(h.p, "id='stale'") != NULL && strstr(h.p, "stale()") != NULL, "dashboard: a failed poll marks the snapshot disconnected");
   CHECK(h.p && strstr(h.p, "Recent requests") != NULL, "dashboard: the recent-requests table is on the page");
+  CHECK(h.p && strstr(h.p, "experts_in_vram") != NULL, "dashboard: the H38 section reads the experts_in_vram snapshot field");
+  CHECK(h.p && strstr(h.p, "H38") != NULL, "dashboard: the H38 expert-cache section is on the page");
+  CHECK(h.p && strstr(h.p, "id='h_hits'") != NULL && strstr(h.p, "id='h_miss'") != NULL && strstr(h.p, "id='h_alloc'") != NULL,
+        "dashboard: the H38 section has a place for the counters and the slab allocation");
+  CHECK(h.p && strstr(h.p, "not in use") != NULL, "dashboard: an unavailable H38 section says so plainly");
   sb_free(&h);
 }
 
@@ -514,6 +615,7 @@ int main(void) {
   test_live_field_types();
   test_outcomes();
   test_rollover();
+  test_h38();
   test_dashboard();
   if (fails) fprintf(stderr, "%d FAILURES\n", fails);
   return fails != 0;

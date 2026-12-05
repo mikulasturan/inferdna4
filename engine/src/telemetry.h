@@ -35,6 +35,19 @@ typedef struct {
  * NULL installs the real one (CLOCK_MONOTONIC and time(NULL)). */
 typedef void (*tel_clock)(void *ctx, double *mono_s, long *wall_s);
 
+/* The H38 outer expert cache, as the engine thread measured it: the live shape
+ * (the cached outer layers, their slots per layer and the bytes actually
+ * allocated for the expert slabs) and the cache's own lifetime counters. This is
+ * the outer expert cache, not GPU-wide memory. on 0: no H38 at all (a CPU run,
+ * or the cache disabled) and /metrics reports the whole section null; on 1 every
+ * value is measured, so a zero stays a zero. The engine thread reads it from the
+ * backend and publishes it; a poll never does. */
+typedef struct {
+  int on;
+  uint32_t layers, slots_per_layer;
+  uint64_t allocated_bytes, hits, misses, dma_bytes, waves, subbatches;
+} tel_h38;
+
 void tel_start(uint32_t context_tokens); /* server startup: clears all state, uptime begins */
 void tel_set_clock(tel_clock fn, void *ctx);
 void tel_admit(void); /* a request joined the inference queue: the one lifetime count */
@@ -43,6 +56,7 @@ void tel_generating(void); /* the decode boundary: the active request generates 
 void tel_prefill(uint32_t done, uint32_t total); /* a prefill work boundary: done of total prompt tokens are ready for generation (total 0: the final prompt length is unknown) */
 void tel_decode(uint32_t out_tokens);            /* a decode-batch boundary: out_tokens output tokens so far, and the live decode speed since decode began */
 void tel_terminal(const tel_term *t); /* the active request ended: one row, the counters and the clearing, published together */
+void tel_h38_publish(const tel_h38 *h); /* the engine thread at model readiness and at request termination: what the backend's H38 cache holds now */
 
 void tel_metrics(sbuf *out); /* the /metrics JSON snapshot: live, totals, requests newest first, ie_serve */
 void tel_dashboard(sbuf *out); /* the /dashboard page: self-contained HTML, inline assets, no external request */

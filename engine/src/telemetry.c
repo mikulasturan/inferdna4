@@ -34,6 +34,7 @@ typedef struct {
   double live_tok_s;               /* the live decode speed (NAN: no usable sample) */
   uint64_t requests_total, prompt_tokens_total, cached_tokens_total, output_tokens_total;
   double decode_ms_total;
+  tel_h38 h38;                     /* the outer expert cache the engine last published (on 0: none) */
   tel_row row[TEL_HISTORY]; /* newest first */
   int latest_error; /* the newest row is a failed request */
 } tel_snap;
@@ -48,6 +49,7 @@ static double T_START_MONO, T_DEQ_MONO;
 static uint64_t T_REQUESTS, T_PROMPT, T_CACHED, T_OUTPUT;
 static double T_DECODE_MS;
 static tel_row T_ROW[TEL_HISTORY];
+static tel_h38 T_H38; /* the engine thread publishes what the H38 outer expert cache holds; polls only copy it */
 static tel_clock T_CLOCK;
 static void *T_CLOCK_CTX;
 
@@ -87,6 +89,7 @@ void tel_start(uint32_t context_tokens) {
   T_START_MONO = mono, T_DEQ_MONO = 0.0;
   T_REQUESTS = T_PROMPT = T_CACHED = T_OUTPUT = 0;
   T_DECODE_MS = 0.0;
+  T_H38 = (tel_h38){0}; /* until readiness publishes it again, the section is unavailable */
   pthread_mutex_unlock(&TM);
 }
 
@@ -187,6 +190,7 @@ static void tel_snapshot(tel_snap *s) {
   s->cached_tokens_total = T_CACHED;
   s->output_tokens_total = T_OUTPUT;
   s->decode_ms_total = T_DECODE_MS;
+  s->h38 = T_H38;
   for (int i = 0; i < T_N; i++) s->row[i] = T_ROW[(T_HEAD + i) % TEL_HISTORY]; /* newest first */
   s->n_rows = T_N;
   s->latest_error = T_N && T_ROW[T_HEAD].status == TEL_ERROR;
@@ -232,6 +236,16 @@ static void tel_json_row(sbuf *b, const tel_row *r) {
   sb_puts(b, "}");
 }
 
+/* What the H38 outer expert cache holds now, published by the engine thread at
+ * model readiness and at request termination: the reading itself is the backend's
+ * (host-side counters, no GPU sync) and never a poll's, so the snapshot only
+ * stores what was measured and changes no counter and no live value. */
+void tel_h38_publish(const tel_h38 *h) {
+  pthread_mutex_lock(&TM);
+  T_H38 = *h;
+  pthread_mutex_unlock(&TM);
+}
+
 void tel_metrics(sbuf *out) {
   tel_snap s;
   tel_snapshot(&s);
@@ -265,7 +279,31 @@ void tel_metrics(sbuf *out) {
   tel_json_num(out, prog, "%.4f");
   sb_puts(out, ",\"context_fill\":");
   tel_json_num(out, fill, "%.4f");
-  sb_puts(out, ",\"experts_in_vram\":null}}");
+  sb_puts(out, ",\"experts_in_vram\":");
+  if (!s.h38.on) sb_puts(out, "null"); /* a CPU run, or H38 disabled: the whole section is unavailable */
+  else { /* every value the cache measured, so a measured zero is a zero */
+    sb_puts(out, "{\"layers\":");
+    tel_json_u64(out, s.h38.layers);
+    sb_puts(out, ",\"slots_per_layer\":");
+    tel_json_u64(out, s.h38.slots_per_layer);
+    sb_puts(out, ",\"allocated_bytes\":");
+    tel_json_u64(out, s.h38.allocated_bytes);
+    sb_puts(out, ",\"hits\":");
+    tel_json_u64(out, s.h38.hits);
+    sb_puts(out, ",\"misses\":");
+    tel_json_u64(out, s.h38.misses);
+    sb_puts(out, ",\"dma_bytes\":");
+    tel_json_u64(out, s.h38.dma_bytes);
+    sb_puts(out, ",\"waves\":");
+    tel_json_u64(out, s.h38.waves);
+    sb_puts(out, ",\"subbatches\":");
+    tel_json_u64(out, s.h38.subbatches);
+    sb_puts(out, ",\"hit_rate\":");
+    const uint64_t lookups = s.h38.hits + s.h38.misses;
+    tel_json_num(out, lookups ? (double)s.h38.hits / (double)lookups : NAN, "%.4f"); /* null before any lookup */
+    sb_puts(out, "}");
+  }
+  sb_puts(out, "}}");
 }
 
 /* The /dashboard page: one self-contained file (inline CSS and JS, no build
@@ -293,6 +331,8 @@ void tel_dashboard(sbuf *out) {
       ".badge.error{color:#210c0a;background:var(--err);border-color:transparent}"
       "#stale{display:none;margin:12px 0 0;padding:8px 12px;border:1px solid var(--err);border-radius:8px;color:var(--err)}"
       "#stale.on{display:block}"
+      "#h38off{display:none;margin:10px 0 0}"
+      "#h38off.on{display:block}"
       ".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px;margin-top:16px}"
       ".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}"
       ".card b{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}"
@@ -323,7 +363,19 @@ void tel_dashboard(sbuf *out) {
       "<h2>Active request</h2>\n"
       "<div class='card'><span>prompt progress</span><div class='bar'><i id='pb'></i></div>"
       "<span>context fill</span><div class='bar'><i id='fb'></i></div></div>\n"
-      "<h2>Recent requests</h2>\n"
+      "<h2>H38 expert cache</h2>\n"
+      "<p class='hint' id='h38off'>not in use: no H38 outer expert cache (a CPU run, or IE_MOE_CACHE_SLOTS unset)</p>\n"
+      "<div class='cards' id='h38'>"
+      "<div class='card'><b id='h_layers'>&#8212;</b><span>outer layers</span></div>"
+      "<div class='card'><b id='h_slots'>&#8212;</b><span>slots per layer</span></div>"
+      "<div class='card'><b id='h_alloc'>&#8212;</b><span>expert slabs</span></div>"
+      "<div class='card'><b id='h_hits'>&#8212;</b><span>hits</span></div>"
+      "<div class='card'><b id='h_miss'>&#8212;</b><span>misses</span></div>"
+      "<div class='card'><b id='h_rate'>&#8212;</b><span>hit rate</span></div>"
+      "<div class='card'><b id='h_dma'>&#8212;</b><span>DMA</span></div>"
+      "<div class='card'><b id='h_waves'>&#8212;</b><span>waves</span></div>"
+      "<div class='card'><b id='h_subs'>&#8212;</b><span>subbatches</span></div>"
+      "</div>\n"      "<h2>Recent requests</h2>\n"
       "<table><thead><tr><th>ended</th><th>status</th><th>duration</th><th>prompt</th><th>cached</th><th>output</th>"
       "<th>decode tok/s</th><th>spec tok/step</th></tr></thead>"
       "<tbody id='rows'><tr><td colspan='8'>none yet</td></tr></tbody></table>\n"
@@ -348,6 +400,16 @@ void tel_dashboard(sbuf *out) {
       "    cell(tr, int(m.prompt_tokens)); cell(tr, int(m.cached_tokens)); cell(tr, int(m.output_tokens));\n"
       "    cell(tr, fmt(m.decode_tok_s, 1)); cell(tr, fmt(m.speculative_tokens_per_step, 2)); return tr; }\n"
       "  function fill(bar, v) { el(bar).style.width = (gone(v) ? 0 : 100 * Math.min(1, Math.max(0, v))) + '%'; }\n"
+      "  function mib(v) { return gone(v) ? DASH : (v >= 1073741824 ? (v / 1073741824).toFixed(2) + ' GiB' : (v / 1048576).toFixed(1) + ' MiB'); }\n"
+      "  function h38(ie) { /* the outer expert cache, or a plain not-in-use note when the server has none */\n"
+      "    var e = ie.experts_in_vram, none = e === null || e === undefined || typeof e !== 'object';\n"
+      "    el('h38').style.display = none ? 'none' : ''; el('h38off').className = none ? 'on' : '';\n"
+      "    if (none) return;\n"
+      "    el('h_layers').textContent = int(e.layers); el('h_slots').textContent = int(e.slots_per_layer);\n"
+      "    el('h_alloc').textContent = mib(e.allocated_bytes); el('h_hits').textContent = int(e.hits);\n"
+      "    el('h_miss').textContent = int(e.misses); el('h_rate').textContent = pct(e.hit_rate);\n"
+      "    el('h_dma').textContent = mib(e.dma_bytes); el('h_waves').textContent = int(e.waves);\n"
+      "    el('h_subs').textContent = int(e.subbatches); }\n"
       "  function render(m) {\n"
       "    var live = m.live || {}, tot = m.totals || {}, ie = m.ie_serve || {}, reqs = m.requests || [], st = live.state || 'idle';\n"
       "    var b = el('state'); b.textContent = st; b.className = 'badge ' + st;\n"
@@ -356,7 +418,7 @@ void tel_dashboard(sbuf *out) {
       "    el('queue').textContent = int(ie.queue_depth); el('requests').textContent = int(ie.requests_total);\n"
       "    el('ptok').textContent = int(ie.prompt_tokens_total); el('hit').textContent = pct(ie.cache_hit_rate);\n"
       "    el('uptime').textContent = up(ie.uptime_s);\n"
-      "    fill('pb', ie.prompt_progress); fill('fb', ie.context_fill);\n"
+      "    fill('pb', ie.prompt_progress); fill('fb', ie.context_fill); h38(ie);\n"
       "    var tb = el('rows'); tb.textContent = '';\n"
       "    if (!reqs.length) { var tr = document.createElement('tr'); cell(tr, 'none yet'); tb.appendChild(tr); }\n"
       "    else for (var i = 0; i < reqs.length; i++) tb.appendChild(row(reqs[i])); }\n"

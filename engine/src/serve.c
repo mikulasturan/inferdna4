@@ -204,6 +204,7 @@ static job *QH, *QT;
 static int QN, BUSY, IS_READY;
 static unsigned long NEXT_RID;
 static int TEL_ROUTES; /* GET /dashboard and /metrics: mounted only when the listen address is loopback */
+static int TEL_GPU; /* the engine runs the GPU backend: only it can hold an H38 outer expert cache to publish */
 
 /* ---- socket helpers ---- */
 static int send_all(int fd, const char *p, size_t n) {
@@ -950,6 +951,20 @@ static tel_status tel_outcome(const job *j) {
   if (j->finish == 2 || j->dead) return TEL_CANCELLED;
   return j->ink_stream_invalid ? TEL_ERROR : TEL_DONE;
 }
+/* The H38 outer expert cache, published for /metrics and the dashboard: the only place the
+ * backend's cache state is read, and only by the engine thread, so a poll never calls the
+ * backend, syncs the GPU or queues inference. Model readiness (the cache is built by then)
+ * and every request termination (its counters moved with that request); the read itself
+ * touches host-side fields only. Not the GPU backend, or no H38: the whole section is null. */
+static void tel_publish_h38(void) {
+  gpu_moe_stats g;
+  tel_h38 h = {0};
+  if (TEL_GPU && B && gpu_moe_cache_stats(B, &g))
+    h = (tel_h38){.on = 1, .layers = g.layers, .slots_per_layer = g.slots_per_layer, .allocated_bytes = g.allocated_bytes,
+                  .hits = g.hits, .misses = g.misses, .dma_bytes = g.dma_bytes, .waves = g.waves, .subbatches = g.subbatches};
+  tel_h38_publish(&h);
+}
+
 /* the terminal row: gs holds what the engine measured (NULL: the request never
  * got to generation, so the row reports null and adds nothing to the totals) */
 static void tel_finish(job *j, tel_status status, const gen_stats *gs) {
@@ -959,6 +974,7 @@ static void tel_finish(job *j, tel_status status, const gen_stats *gs) {
     t.n_out = gs->n_out, t.steps = gs->steps, t.decode_ms = gs->gen_ms;
   }
   tel_terminal(&t);
+  tel_publish_h38(); /* the cache counted this request's experts: publish that with its row */
 }
 
 static void run_job(job *j) {
@@ -1362,6 +1378,7 @@ static void *engine_main(void *arg) {
   if (gpu) graph_cap_exp_gu(&GR, &M);
   plan_arena(&GR, 1);
   B = gpu ? gpu_open(&M, &GR, O.hsaco) : cpu_open(&M, &GR);
+  TEL_GPU = gpu; /* from here tel_publish_h38 may ask the GPU backend what its cache holds */
   gen_init(&GC, B, &M, &GR);
   if (O.mmproj) {
     if (INKLING2) {
@@ -1403,6 +1420,7 @@ static void *engine_main(void *arg) {
   for (int i = 0; i < 8; i++)
     if (STOP_IDS[i] >= 0) fprintf(stderr, " %lld", (long long)STOP_IDS[i]);
   fprintf(stderr, "%s\n", FLINT ? " (flint chat template)" : INKLING2 ? " (inkling2 chat template)" : "");
+  tel_publish_h38(); /* model readiness: the backend and its expert cache exist, so /metrics can answer from here on */
 
   pthread_mutex_lock(&QM);
   IS_READY = 1;
